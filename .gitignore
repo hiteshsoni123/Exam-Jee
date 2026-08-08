@@ -1,0 +1,11 @@
+jee.db
+storage/
+__pycache__/
+*.pyc
+.env
+.venv/
+node_modules/
+.next/
+out/
+dist/
+.DS_Store
