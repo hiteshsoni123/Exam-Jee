@@ -34,7 +34,15 @@ class OllamaProvider(AIProvider):
             payload["images"] = [b64(i) for i in images]
         r = httpx.post(f"{self.base_url}/api/generate", json=payload,
                        timeout=self.timeout)
-        r.raise_for_status()
+        if r.status_code != 200:
+            detail = ""
+            try:
+                detail = r.json().get("error", r.text[:200])
+            except Exception:
+                detail = r.text[:200]
+            if "not found" in detail.lower():
+                detail += f" — run:  ollama pull {model}"
+            raise RuntimeError(f"Ollama error ({r.status_code}): {detail}")
         return r.json()["response"]
 
     def chat_json(self, *, model: str, system: str, user: str,

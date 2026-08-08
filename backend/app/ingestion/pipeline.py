@@ -37,6 +37,7 @@ def run_job(job_id: str, file_bytes: bytes) -> None:
         db.commit()
 
         total_saved, failures = 0, 0
+        last_error: str | None = None
         for page in pages:
             job.progress = {"page": page["page_no"], "total_pages": len(pages),
                             "stage": "extracting", "saved": total_saved}
@@ -44,8 +45,9 @@ def run_job(job_id: str, file_bytes: bytes) -> None:
             try:
                 extracted = ai.extract_questions(page["image_bytes"],
                                                  ocr_hint=page["text_hint"])
-            except Exception:
+            except Exception as e:
                 log.exception("extract failed page %s", page["page_no"])
+                last_error = f"Page {page['page_no']} extraction failed: {e}"
                 failures += 1
                 continue
 
@@ -59,12 +61,15 @@ def run_job(job_id: str, file_bytes: bytes) -> None:
                     job.progress = {**job.progress, "saved": total_saved,
                                     "stage": "processing questions"}
                     db.commit()
-                except Exception:
+                except Exception as e:
                     db.rollback()
                     log.exception("question failed")
+                    last_error = f"Question processing failed: {e}"
                     failures += 1
 
         job.status = "completed" if failures == 0 else ("partial" if total_saved else "failed")
+        if job.status != "completed" and last_error:
+            job.error = last_error[:800]
         job.finished_at = datetime.now(timezone.utc)
         job.progress = {**(job.progress or {}), "stage": "done", "failures": failures}
         db.commit()
