@@ -20,22 +20,31 @@ class OllamaProvider(AIProvider):
             return False
 
     def _generate(self, model: str, system: str, user: str,
-                  images: list[bytes] | None, fmt: str | None) -> str:
+                  images: list[bytes] | None, fmt: str | None) -> tuple[str, str]:
+        """Returns (response, thinking). think=False disables Qwen3/DeepSeek
+        thinking mode so the answer lands in `response` (otherwise it can be
+        empty while the reasoning sits in `thinking`)."""
         payload: dict[str, Any] = {
             "model": model,
             "system": system,
             "prompt": user,
             "stream": False,
+            "think": False,
             "options": {"temperature": 0.2, "num_ctx": 8192},
         }
         if fmt:
             payload["format"] = fmt  # "json" → Ollama-enforced JSON output
         if images:
             payload["images"] = [b64(i) for i in images]
+
         r = httpx.post(f"{self.base_url}/api/generate", json=payload,
                        timeout=self.timeout)
+        if r.status_code == 400 and "think" in r.text.lower():
+            # older Ollama or model without thinking support — retry without it
+            payload.pop("think", None)
+            r = httpx.post(f"{self.base_url}/api/generate", json=payload,
+                           timeout=self.timeout)
         if r.status_code != 200:
-            detail = ""
             try:
                 detail = r.json().get("error", r.text[:200])
             except Exception:
@@ -43,7 +52,8 @@ class OllamaProvider(AIProvider):
             if "not found" in detail.lower():
                 detail += f" — run:  ollama pull {model}"
             raise RuntimeError(f"Ollama error ({r.status_code}): {detail}")
-        return r.json()["response"]
+        data = r.json()
+        return data.get("response", ""), data.get("thinking", "")
 
     def chat_json(self, *, model: str, system: str, user: str,
                   images: list[bytes] | None = None,
@@ -51,8 +61,15 @@ class OllamaProvider(AIProvider):
         prompt = user
         if schema_hint:
             prompt += f"\n\nRespond ONLY with JSON matching this shape:\n{schema_hint}"
-        out = self._generate(model, system, prompt, images, "json")
-        return extract_json(out)
+        out, thinking = self._generate(model, system, prompt, images, "json")
+        try:
+            return extract_json(out)
+        except ValueError:
+            # some thinking models put everything in `thinking` — salvage it
+            if thinking:
+                return extract_json(thinking)
+            raise
 
     def chat_text(self, *, model: str, system: str, user: str) -> str:
-        return self._generate(model, system, user, None, None)
+        out, thinking = self._generate(model, system, user, None, None)
+        return out or thinking
