@@ -8,6 +8,7 @@ enforce fixed-taxonomy, structured-JSON outputs.
 """
 from __future__ import annotations
 import json
+import logging
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,8 @@ from .base import AIProvider
 from .ollama_provider import OllamaProvider
 from .mock_provider import MockProvider
 from ..config import settings
+
+log = logging.getLogger("ai_service")
 
 SYLLABUS_PATH = Path(__file__).resolve().parent.parent / "data" / "jee_syllabus.json"
 
@@ -34,6 +37,68 @@ def _provider() -> AIProvider:
     # auto: use Ollama when reachable, else fall back to mock
     o = OllamaProvider()
     return o if o.available() else MockProvider()
+
+
+def _normalize_extraction(out: Any) -> list[dict]:
+    """Tolerate the many shapes small models return and coerce them into
+    [{original_text, options, printed_answer, question_type_guess, has_diagram}]."""
+    qs: list | None = None
+    if isinstance(out, list):
+        qs = out
+    elif isinstance(out, dict):
+        for key in ("questions", "items", "data", "result", "extracted_questions"):
+            if isinstance(out.get(key), list):
+                qs = out[key]
+                break
+        if qs is None and any(k in out for k in
+                              ("original_text", "question_text", "question", "text")):
+            qs = [out]  # single question returned as a bare object
+    norm: list[dict] = []
+    for q in qs or []:
+        if isinstance(q, str):
+            q = {"original_text": q}
+        if not isinstance(q, dict):
+            continue
+        text = (q.get("original_text") or q.get("question_text") or
+                q.get("question") or q.get("text") or "")
+        opts = q.get("options")
+        if isinstance(opts, dict):  # {"A": "10", "B": "20"} style
+            opts = [{"key": str(k).strip().upper()[:1], "text": str(v)}
+                    for k, v in opts.items()]
+        elif isinstance(opts, list):
+            fixed = []
+            for i, o in enumerate(opts):
+                if isinstance(o, dict) and "key" in o and "text" in o:
+                    fixed.append({"key": str(o["key"]).strip().upper()[:1],
+                                  "text": str(o["text"])})
+                elif isinstance(o, dict) and len(o) == 1:  # [{"A": "10"}]
+                    k, v = next(iter(o.items()))
+                    fixed.append({"key": str(k).strip().upper()[:1], "text": str(v)})
+                elif isinstance(o, str):
+                    s = o.strip()
+                    # strip "A) 10" / "A. 10" / "(A) 10" prefixes
+                    key = None
+                    if len(s) > 2 and s[0] in "ABCDabcd(":
+                        t = s.lstrip("(")
+                        if t[:1].upper() in "ABCD" and t[1:2] in ").:- ":
+                            key, s = t[0].upper(), t[2:].strip()
+                    fixed.append({"key": key or ("ABCD"[i] if i < 4 else "?"),
+                                  "text": s})
+            opts = fixed
+        if opts is not None and len(opts) == 0:
+            opts = None
+        qt = (q.get("question_type_guess") or q.get("question_type") or
+              "single_correct")
+        norm.append({
+            "original_text": str(text).strip(),
+            "options": opts,
+            "printed_answer": q.get("printed_answer") or q.get("answer_key") or None,
+            "question_type_guess": qt if qt in ("single_correct", "multiple_correct",
+                                                "numerical", "assertion_reason")
+                                   else "single_correct",
+            "has_diagram": bool(q.get("has_diagram")),
+        })
+    return [q for q in norm if len(q["original_text"]) >= 10]
 
 
 class AIService:
@@ -65,7 +130,11 @@ class AIService:
                   '"printed_answer": str | null, "question_type_guess": str, "has_diagram": bool}]')
         out = self.provider.chat_json(model=settings.vision_model, system=system,
                                       user=user, images=[page_image], schema_hint=schema)
-        return out if isinstance(out, list) else out.get("questions", [])
+        questions = _normalize_extraction(out)
+        if not questions:
+            log.warning("extract: no questions recognized in model output: %s",
+                        str(out)[:800])
+        return questions
 
     # --------------------------------------------------------------- classify
     def classify(self, question_text: str) -> dict:

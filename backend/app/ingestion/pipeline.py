@@ -68,6 +68,12 @@ def run_job(job_id: str, file_bytes: bytes) -> None:
                     failures += 1
 
         job.status = "completed" if failures == 0 else ("partial" if total_saved else "failed")
+        if total_saved == 0 and failures == 0:
+            job.status = "failed"
+            job.error = ("AI could not detect any question in the image. "
+                         "Try a clearer, higher-resolution photo (crop to the "
+                         "question, good lighting, straight angle). Backend "
+                         "terminal has the raw model output for debugging.")
         if job.status != "completed" and last_error:
             job.error = last_error[:800]
         job.finished_at = datetime.now(timezone.utc)
